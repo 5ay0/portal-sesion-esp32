@@ -82,6 +82,13 @@ def validar_usuario(username: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z0-9_.-]{3,24}", username))
 
 
+def limpiar_origen(origen: object, default: str = "ESP32-Portal") -> str:
+    val = str(origen or "").strip()
+    if not val:
+        return default
+    return val[:40]
+
+
 def db_connect() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -160,7 +167,22 @@ def obtener_datos_admin(filtro_usuario: str = "", filtro_evento: str = "") -> di
                 "SELECT username, creado_en FROM sesiones WHERE activa = 1 ORDER BY creado_en DESC"
             ).fetchall()
         ]
-        total_usuarios = conn.execute("SELECT COUNT(*) AS c FROM usuarios").fetchone()["c"]
+
+        usuarios_rows = conn.execute(
+            """
+            SELECT u.id, u.username, u.creado_en,
+                   (SELECT COUNT(*) FROM sesiones s WHERE s.username = u.username AND s.activa = 1) AS sesiones_activas
+            FROM usuarios u
+            ORDER BY u.id DESC
+            """
+        ).fetchall()
+
+        usuarios = []
+        for row in usuarios_rows:
+            u = dict(row)
+            lock_exp = LOCKED_UNTIL.get(u["username"], 0)
+            u["bloqueado_seg"] = int(lock_exp - ahora_ts) if lock_exp > ahora_ts else 0
+            usuarios.append(u)
 
         query = "SELECT id, fecha_hora, username, evento, detalle, origen FROM historial WHERE 1=1"
         params = []
@@ -179,8 +201,9 @@ def obtener_datos_admin(filtro_usuario: str = "", filtro_evento: str = "") -> di
             conteos[row["evento"]] = row["c"]
 
     return {
-        "total_usuarios": total_usuarios,
+        "total_usuarios": len(usuarios),
         "sesiones_activas": sesiones_activas,
+        "usuarios": usuarios,
         "conteos": conteos,
         "eventos": eventos,
     }
@@ -189,7 +212,7 @@ def obtener_datos_admin(filtro_usuario: str = "", filtro_evento: str = "") -> di
 # ==========================================================
 # HTML DEL PANEL DE ADMINISTRADOR
 # ==========================================================
-HTML_ADMIN_LOGIN = """<!DOCTYPE html>
+HTML_ADMIN_LOGIN = r"""<!DOCTYPE html>
 <html lang="es">
 <head>
   <meta charset="UTF-8">
@@ -197,7 +220,7 @@ HTML_ADMIN_LOGIN = """<!DOCTYPE html>
   <title>Admin — Control de Sesiones</title>
   <style>
     body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }
-    .card { background: #1e293b; padding: 2rem; border-radius: 12px; width: 100%; max-width: 360px; box-shadow: 0 10px 25px rgba(0,0,0,.4); }
+    .card { background: #1e293b; padding: 2rem; border-radius: 12px; width: 100%; max-width: 360px; box-shadow: 0 10px 25px rgba(0,0,0,.4); border: 1px solid #334155; }
     h1 { margin-top: 0; font-size: 1.35rem; color: #38bdf8; }
     label { display: block; margin: .8rem 0 .3rem; font-size: .9rem; color: #cbd5e1; }
     input { width: 100%; padding: .65rem; border-radius: 6px; border: 1px solid #334155; background: #0f172a; color: #fff; box-sizing: border-box; }
@@ -209,7 +232,7 @@ HTML_ADMIN_LOGIN = """<!DOCTYPE html>
 <body>
   <div class="card">
     <h1>Panel Administrador</h1>
-    <p style="font-size:.85rem;color:#94a3b8;">Inicia sesión para consultar el historial en la nube.</p>
+    <p style="font-size:.85rem;color:#94a3b8;">Inicia sesión para gestionar usuarios y consultar el historial en la nube.</p>
     <div class="err">{ERR_MSG}</div>
     <form method="POST" action="/admin/login">
       <label for="username">Usuario administrador</label>
@@ -223,47 +246,75 @@ HTML_ADMIN_LOGIN = """<!DOCTYPE html>
 </html>
 """
 
-HTML_ADMIN_DASHBOARD = """<!DOCTYPE html>
+HTML_ADMIN_DASHBOARD = r"""<!DOCTYPE html>
 <html lang="es">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Historial de Accesos — Admin</title>
+  <title>Panel Administrador — Control de Sesiones</title>
   <style>
+    * { box-sizing: border-box; }
     body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 1.5rem; }
-    .wrap { max-width: 1100px; margin: 0 auto; }
+    .wrap { max-width: 1180px; margin: 0 auto; }
     header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem; margin-bottom: 1.5rem; }
-    h1 { margin: 0; font-size: 1.5rem; color: #38bdf8; }
-    .badge-live { background: #064e3b; color: #6ee7b7; padding: .35rem .7rem; border-radius: 999px; font-size: .8rem; font-weight: 600; }
-    .btn-out { background: #dc2626; color: #fff; border: none; padding: .5rem .9rem; border-radius: 6px; cursor: pointer; font-weight: 600; }
+    h1 { margin: 0 0 .35rem; font-size: 1.5rem; color: #38bdf8; }
+    h2 { margin: 0 0 .9rem; font-size: 1.1rem; color: #f8fafc; }
+    .badge-live { background: #064e3b; color: #6ee7b7; padding: .35rem .7rem; border-radius: 999px; font-size: .8rem; font-weight: 600; display: inline-block; }
+    .btn { border: none; padding: .5rem .85rem; border-radius: 6px; cursor: pointer; font-weight: 600; font-size: .85rem; color: #fff; }
+    .btn:disabled { opacity: .6; cursor: not-allowed; }
+    .btn-primary { background: #0284c7; }
+    .btn-primary:hover:not(:disabled) { background: #0369a1; }
+    .btn-warn { background: #b45309; }
+    .btn-warn:hover:not(:disabled) { background: #92400e; }
+    .btn-danger { background: #dc2626; }
+    .btn-danger:hover:not(:disabled) { background: #b91c1c; }
+    .btn-ghost { background: #334155; color: #e2e8f0; }
+    .btn-ghost:hover:not(:disabled) { background: #475569; }
+    .btn-sm { padding: .32rem .6rem; font-size: .78rem; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 1rem; margin-bottom: 1.5rem; }
     .stat { background: #1e293b; padding: 1rem; border-radius: 10px; border: 1px solid #334155; }
     .stat small { color: #94a3b8; display: block; }
     .stat strong { font-size: 1.6rem; color: #f8fafc; }
-    .panel { background: #1e293b; padding: 1rem; border-radius: 10px; border: 1px solid #334155; margin-bottom: 1.2rem; }
-    .filters { display: flex; gap: .75rem; flex-wrap: wrap; margin-bottom: 1rem; }
-    input, select { padding: .5rem .7rem; border-radius: 6px; border: 1px solid #334155; background: #0f172a; color: #fff; }
-    table { width: 100%; border-collapse: collapse; font-size: .9rem; }
-    th, td { text-align: left; padding: .65rem; border-bottom: 1px solid #334155; }
+    .panel { background: #1e293b; padding: 1.15rem; border-radius: 10px; border: 1px solid #334155; margin-bottom: 1.25rem; }
+    .filters, .inline-form { display: flex; gap: .65rem; flex-wrap: wrap; align-items: center; margin-bottom: 1rem; }
+    input, select { padding: .52rem .75rem; border-radius: 6px; border: 1px solid #334155; background: #0f172a; color: #fff; font-size: .9rem; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: .88rem; }
+    th, td { text-align: left; padding: .65rem; border-bottom: 1px solid #334155; vertical-align: middle; }
     th { color: #94a3b8; font-weight: 600; }
-    .tag { padding: .2rem .55rem; border-radius: 6px; font-size: .78rem; font-weight: 600; display: inline-block; }
+    .actions { display: flex; gap: .4rem; flex-wrap: wrap; }
+    .tag { padding: .2rem .55rem; border-radius: 6px; font-size: .76rem; font-weight: 600; display: inline-block; }
     .ev-registro { background: #1e3a8a; color: #bfdbfe; }
     .ev-login_exitoso { background: #064e3b; color: #6ee7b7; }
     .ev-login_fallido { background: #7f1d1d; color: #fecaca; }
     .ev-bloqueo_fuerza_bruta { background: #9a3412; color: #fed7aa; }
     .ev-cambio_password { background: #581c87; color: #e9d5ff; }
     .ev-logout { background: #334155; color: #cbd5e1; }
+    .ev-admin_crear_usuario { background: #0c4a6e; color: #7dd3fc; }
+    .ev-admin_editar_usuario { background: #713f12; color: #fde68a; }
+    .ev-admin_eliminar_usuario { background: #881337; color: #fecdd3; }
+    .ev-admin_forzar_logout { background: #4c1d95; color: #ddd6fe; }
+    .msg { padding: .7rem .85rem; border-radius: 8px; font-size: .86rem; margin-bottom: 1rem; display: none; }
+    .msg.ok { background: #064e3b; color: #6ee7b7; border: 1px solid #10b981; display: block; }
+    .msg.err { background: #7f1d1d; color: #fecaca; border: 1px solid #ef4444; display: block; }
+    .hint { font-size: .8rem; color: #94a3b8; margin: -.5rem 0 1rem; }
+    .modal-backdrop { position: fixed; inset: 0; background: rgba(2,6,23,.75); display: none; justify-content: center; align-items: center; padding: 1rem; z-index: 50; }
+    .modal-backdrop.open { display: flex; }
+    .modal { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 1.4rem; width: 100%; max-width: 420px; box-shadow: 0 20px 40px rgba(0,0,0,.5); }
+    .modal label { display: block; margin: .75rem 0 .25rem; font-size: .85rem; color: #cbd5e1; }
+    .modal input { width: 100%; }
+    .modal-footer { display: flex; justify-content: flex-end; gap: .6rem; margin-top: 1.2rem; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <header>
       <div>
-        <h1>Control de Sesiones — Historial en la Nube</h1>
+        <h1>Control de Sesiones — Panel de Administración</h1>
         <span class="badge-live" id="liveStatus">En vivo (SSE conectado)</span>
       </div>
       <form method="POST" action="/admin/logout">
-        <button class="btn-out" type="submit">Cerrar sesión Admin</button>
+        <button class="btn btn-danger" type="submit">Cerrar sesión Admin</button>
       </form>
     </header>
 
@@ -277,28 +328,87 @@ HTML_ADMIN_DASHBOARD = """<!DOCTYPE html>
 
     <div class="panel">
       <strong>Sesiones conectadas actualmente:</strong>
-      <div id="activeList" style="margin-top:.5rem;color:#94a3b8;font-size:.9rem;">Ninguna</div>
+      <div id="activeList" style="margin-top:.55rem;color:#94a3b8;font-size:.9rem;">Ninguna</div>
     </div>
 
+    <!-- GESTIÓN DE USUARIOS -->
     <div class="panel">
+      <h2>Gestión de Usuarios</h2>
+      <div id="adminMsg" class="msg" role="alert"></div>
+
+      <form class="inline-form" id="createUserForm" onsubmit="crearUsuario(event)">
+        <input id="newUser" placeholder="Nuevo usuario (3-24 caracteres)" required>
+        <input id="newPass" type="password" placeholder="Contraseña inicial (mín. 6)" required>
+        <button class="btn btn-primary" id="btnCreateUser" type="submit">+ Crear usuario</button>
+      </form>
+      <p class="hint">Los usuarios creados aquí podrán iniciar sesión directamente desde el portal del ESP32. Permitidos: letras, números, punto (.), guion (-) y guion bajo (_).</p>
+
       <div class="filters">
-        <input id="fUser" placeholder="Filtrar por usuario...">
+        <input id="fUserTable" placeholder="Buscar usuario registrado...">
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Usuario</th>
+              <th>Fecha de registro</th>
+              <th>Estado</th>
+              <th>Acciones</th>
+            </tr>
+          </thead>
+          <tbody id="usersTbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- HISTORIAL -->
+    <div class="panel">
+      <h2>Historial de Movimientos</h2>
+      <div class="filters">
+        <input id="fUser" placeholder="Filtrar historial por usuario...">
         <select id="fEvent">
           <option value="">Todos los eventos</option>
-          <option value="registro">Registro de usuario</option>
+          <option value="registro">Registro (Portal)</option>
           <option value="login_exitoso">Inicio de sesión</option>
           <option value="cambio_password">Cambio de contraseña</option>
           <option value="logout">Desconexión (Logout)</option>
           <option value="login_fallido">Intento fallido</option>
           <option value="bloqueo_fuerza_bruta">Bloqueo fuerza bruta</option>
+          <option value="admin_crear_usuario">Admin: Usuario creado</option>
+          <option value="admin_editar_usuario">Admin: Usuario editado</option>
+          <option value="admin_eliminar_usuario">Admin: Usuario eliminado</option>
+          <option value="admin_forzar_logout">Admin: Sesión cerrada / Desbloqueo</option>
         </select>
       </div>
-      <table>
-        <thead>
-          <tr><th>Fecha y Hora</th><th>Usuario</th><th>Evento</th><th>Detalle</th><th>Origen</th></tr>
-        </thead>
-        <tbody id="tbody"></tbody>
-      </table>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Fecha y Hora</th><th>Usuario</th><th>Evento</th><th>Detalle</th><th>Origen</th></tr>
+          </thead>
+          <tbody id="tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL EDITAR USUARIO -->
+  <div class="modal-backdrop" id="editModal">
+    <div class="modal">
+      <h2 style="margin-bottom:.3rem;">Editar usuario</h2>
+      <p class="hint" style="margin:0 0 .8rem;">Puedes cambiar el nombre de usuario, asignar una nueva contraseña o ambos.</p>
+      <form id="editUserForm" onsubmit="guardarEdicion(event)">
+        <input type="hidden" id="editId">
+        <label for="editUsername">Nombre de usuario</label>
+        <input id="editUsername" required>
+        <label for="editPassword">Nueva contraseña (déjalo vacío para no cambiarla)</label>
+        <input id="editPassword" type="password" placeholder="Mínimo 6 caracteres">
+        <div class="modal-footer">
+          <button class="btn btn-ghost" type="button" onclick="cerrarModal()">Cancelar</button>
+          <button class="btn btn-primary" id="btnSaveEdit" type="submit">Guardar cambios</button>
+        </div>
+      </form>
     </div>
   </div>
 
@@ -309,11 +419,74 @@ HTML_ADMIN_DASHBOARD = """<!DOCTYPE html>
       login_fallido: "Acceso fallido",
       bloqueo_fuerza_bruta: "Bloqueo temporal",
       cambio_password: "Cambio de contraseña",
-      logout: "Desconexión"
+      logout: "Desconexión",
+      admin_crear_usuario: "Admin: Creado",
+      admin_editar_usuario: "Admin: Editado",
+      admin_eliminar_usuario: "Admin: Eliminado",
+      admin_forzar_logout: "Admin: Desconectado"
     };
+
+    let usuariosCache = [];
 
     function esc(s) {
       return String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+    }
+
+    function showAdminMsg(text, ok) {
+      const box = document.getElementById("adminMsg");
+      box.textContent = text;
+      box.className = "msg " + (ok ? "ok" : "err");
+    }
+
+    async function adminPost(url, payload) {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      if (res.status === 401) { window.location.reload(); return null; }
+      return await res.json();
+    }
+
+    function renderUsuarios() {
+      const filtro = document.getElementById("fUserTable").value.trim().toLowerCase();
+      const lista = filtro
+        ? usuariosCache.filter(u => u.username.toLowerCase().includes(filtro))
+        : usuariosCache;
+
+      const tb = document.getElementById("usersTbody");
+      if (!lista.length) {
+        tb.innerHTML = `<tr><td colspan="5" style="color:#94a3b8;">No hay usuarios que coincidan.</td></tr>`;
+        return;
+      }
+
+      tb.innerHTML = lista.map(u => {
+        let estadoHtml = `<span class="tag ev-logout">Desconectado</span>`;
+        if (u.bloqueado_seg > 0) {
+          estadoHtml = `<span class="tag ev-bloqueo_fuerza_bruta">Bloqueado (${u.bloqueado_seg}s)</span>`;
+        } else if (u.sesiones_activas > 0) {
+          estadoHtml = `<span class="tag ev-login_exitoso">Conectado (${u.sesiones_activas})</span>`;
+        }
+
+        const btnDesconectar = (u.sesiones_activas > 0 || u.bloqueado_seg > 0)
+          ? `<button class="btn btn-warn btn-sm" type="button" onclick="forzarDesconexion(${u.id})">${u.bloqueado_seg > 0 ? "Desbloquear" : "Desconectar"}</button>`
+          : "";
+
+        return `
+          <tr>
+            <td>#${u.id}</td>
+            <td><strong>${esc(u.username)}</strong></td>
+            <td>${esc(u.creado_en)}</td>
+            <td>${estadoHtml}</td>
+            <td>
+              <div class="actions">
+                <button class="btn btn-primary btn-sm" type="button" onclick="abrirModal(${u.id})">Editar</button>
+                ${btnDesconectar}
+                <button class="btn btn-danger btn-sm" type="button" onclick="eliminarUsuario(${u.id})">Eliminar</button>
+              </div>
+            </td>
+          </tr>`;
+      }).join("");
     }
 
     async function cargar() {
@@ -331,8 +504,11 @@ HTML_ADMIN_DASHBOARD = """<!DOCTYPE html>
 
       const act = document.getElementById("activeList");
       act.innerHTML = d.sesiones_activas.length
-        ? d.sesiones_activas.map(s => `<span class="tag ev-login_exitoso" style="margin-right:.4rem;">${esc(s.username)} (desde ${esc(s.creado_en)})</span>`).join("")
+        ? d.sesiones_activas.map(s => `<span class="tag ev-login_exitoso" style="margin:.2rem .4rem .2rem 0;">${esc(s.username)} (desde ${esc(s.creado_en)})</span>`).join("")
         : "Ningún usuario conectado actualmente.";
+
+      usuariosCache = d.usuarios || [];
+      renderUsuarios();
 
       const tb = document.getElementById("tbody");
       tb.innerHTML = d.eventos.length
@@ -347,8 +523,86 @@ HTML_ADMIN_DASHBOARD = """<!DOCTYPE html>
         : `<tr><td colspan="5" style="color:#94a3b8;">Sin registros todavía.</td></tr>`;
     }
 
+    async function crearUsuario(ev) {
+      ev.preventDefault();
+      const btn = document.getElementById("btnCreateUser");
+      const username = document.getElementById("newUser").value.trim();
+      const password = document.getElementById("newPass").value;
+      btn.disabled = true;
+      try {
+        const data = await adminPost("/admin/api/usuarios/crear", { username, password });
+        if (!data) return;
+        showAdminMsg(data.mensaje || data.error || "Operación completada.", Boolean(data.ok));
+        if (data.ok) {
+          document.getElementById("createUserForm").reset();
+          cargar();
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function abrirModal(id) {
+      const u = usuariosCache.find(x => x.id === id);
+      if (!u) return;
+      document.getElementById("editId").value = u.id;
+      document.getElementById("editUsername").value = u.username;
+      document.getElementById("editPassword").value = "";
+      document.getElementById("editModal").classList.add("open");
+    }
+
+    function cerrarModal() {
+      document.getElementById("editModal").classList.remove("open");
+    }
+
+    async function guardarEdicion(ev) {
+      ev.preventDefault();
+      const btn = document.getElementById("btnSaveEdit");
+      const id = Number(document.getElementById("editId").value);
+      const username = document.getElementById("editUsername").value.trim();
+      const new_password = document.getElementById("editPassword").value;
+      btn.disabled = true;
+      try {
+        const data = await adminPost("/admin/api/usuarios/editar", { id, username, new_password });
+        if (!data) return;
+        showAdminMsg(data.mensaje || data.error || "Operación completada.", Boolean(data.ok));
+        if (data.ok) {
+          cerrarModal();
+          cargar();
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function forzarDesconexion(id) {
+      const u = usuariosCache.find(x => x.id === id);
+      if (!u) return;
+      const data = await adminPost("/admin/api/usuarios/desconectar", { id });
+      if (!data) return;
+      showAdminMsg(data.mensaje || data.error || "Operación completada.", Boolean(data.ok));
+      cargar();
+    }
+
+    async function eliminarUsuario(id) {
+      const u = usuariosCache.find(x => x.id === id);
+      if (!u) return;
+      if (!confirm(`¿Seguro que deseas eliminar al usuario "${u.username}"? Se cerrarán sus sesiones activas y ya no podrá acceder.`)) {
+        return;
+      }
+      const data = await adminPost("/admin/api/usuarios/eliminar", { id });
+      if (!data) return;
+      showAdminMsg(data.mensaje || data.error || "Operación completada.", Boolean(data.ok));
+      cargar();
+    }
+
     document.getElementById("fUser").addEventListener("input", cargar);
     document.getElementById("fEvent").addEventListener("change", cargar);
+    document.getElementById("fUserTable").addEventListener("input", renderUsuarios);
+    document.getElementById("editModal").addEventListener("click", (ev) => {
+      if (ev.target.id === "editModal") cerrarModal();
+    });
+
     cargar();
 
     const sse = new EventSource("/admin/stream");
@@ -543,6 +797,28 @@ class PortalHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
 
+        # --- API de Gestión de Usuarios del Administrador ---
+        if path.startswith("/admin/api/usuarios/"):
+            if not self._is_admin_logged():
+                self._send_json(401, {"ok": False, "error": "Sesión de administrador requerida."})
+                return
+            data = self._read_json()
+            if data is None:
+                self._send_json(400, {"ok": False, "error": "JSON inválido."})
+                return
+
+            if path == "/admin/api/usuarios/crear":
+                self._handle_admin_create_user(data)
+            elif path == "/admin/api/usuarios/editar":
+                self._handle_admin_edit_user(data)
+            elif path == "/admin/api/usuarios/eliminar":
+                self._handle_admin_delete_user(data)
+            elif path == "/admin/api/usuarios/desconectar":
+                self._handle_admin_force_logout(data)
+            else:
+                self._send_json(404, {"ok": False, "error": "Acción de administración no encontrada."})
+            return
+
         # --- API del Portal ESP32 (Capa de Solicitudes: X-Portal-Key obligatoria) ---
         if path.startswith("/api/portal/"):
             if not self._check_portal_key():
@@ -568,10 +844,167 @@ class PortalHandler(BaseHTTPRequestHandler):
 
         self._send_json(404, {"ok": False, "error": "Ruta no encontrada."})
 
-    # ----------------- LÓGICA DEL PORTAL -----------------
+    # ----------------- GESTIÓN DE USUARIOS (ADMIN) -----------------
+    def _handle_admin_create_user(self, data: dict) -> None:
+        username = str(data.get("username", "")).strip()
+        password = str(data.get("password", ""))
+
+        if not validar_usuario(username):
+            self._send_json(400, {"ok": False, "error": "Usuario inválido (3-24 caracteres: letras, números, . _ -)."})
+            return
+        if len(password) < 6:
+            self._send_json(400, {"ok": False, "error": "La contraseña debe tener al menos 6 caracteres."})
+            return
+
+        pwd_hash, salt_hex = hash_password(password)
+        creado = ahora_local_str()
+        try:
+            with DB_LOCK, db_connect() as conn:
+                conn.execute(
+                    "INSERT INTO usuarios (username, password_hash, salt, creado_en) VALUES (?, ?, ?, ?)",
+                    (username, pwd_hash, salt_hex, creado),
+                )
+                conn.commit()
+        except sqlite3.IntegrityError:
+            self._send_json(409, {"ok": False, "error": f"El usuario '{username}' ya existe."})
+            return
+
+        registrar_evento(
+            username,
+            "admin_crear_usuario",
+            "Cuenta creada directamente por el administrador.",
+            origen="Panel-Admin",
+        )
+        self._send_json(201, {"ok": True, "mensaje": f"Usuario '{username}' creado. Ya puede iniciar sesión en el portal."})
+
+    def _handle_admin_edit_user(self, data: dict) -> None:
+        try:
+            user_id = int(data.get("id", 0))
+        except (TypeError, ValueError):
+            self._send_json(400, {"ok": False, "error": "ID de usuario inválido."})
+            return
+
+        new_username = str(data.get("username", "")).strip()
+        new_password = str(data.get("new_password", ""))
+
+        if not validar_usuario(new_username):
+            self._send_json(400, {"ok": False, "error": "Usuario inválido (3-24 caracteres: letras, números, . _ -)."})
+            return
+        if new_password and len(new_password) < 6:
+            self._send_json(400, {"ok": False, "error": "La nueva contraseña debe tener al menos 6 caracteres."})
+            return
+
+        cambios = []
+        with DB_LOCK, db_connect() as conn:
+            row = conn.execute("SELECT id, username FROM usuarios WHERE id = ?", (user_id,)).fetchone()
+            if not row:
+                self._send_json(404, {"ok": False, "error": "El usuario no existe."})
+                return
+
+            old_username = row["username"]
+            cambia_nombre = new_username != old_username
+            cambia_pass = bool(new_password)
+
+            if not cambia_nombre and not cambia_pass:
+                self._send_json(400, {"ok": False, "error": "No se detectaron cambios (modifica el nombre o escribe una nueva contraseña)."})
+                return
+
+            if cambia_nombre:
+                existe = conn.execute(
+                    "SELECT id FROM usuarios WHERE username = ? AND id != ?",
+                    (new_username, user_id),
+                ).fetchone()
+                if existe:
+                    self._send_json(409, {"ok": False, "error": f"El nombre de usuario '{new_username}' ya está en uso."})
+                    return
+
+            if cambia_pass:
+                pwd_hash, salt_hex = hash_password(new_password)
+                conn.execute(
+                    "UPDATE usuarios SET username = ?, password_hash = ?, salt = ? WHERE id = ?",
+                    (new_username, pwd_hash, salt_hex, user_id),
+                )
+                cambios.append("contraseña restablecida")
+            else:
+                conn.execute("UPDATE usuarios SET username = ? WHERE id = ?", (new_username, user_id))
+
+            if cambia_nombre:
+                conn.execute("UPDATE sesiones SET username = ? WHERE username = ?", (new_username, old_username))
+                FAILED_LOGINS.pop(old_username, None)
+                LOCKED_UNTIL.pop(old_username, None)
+                cambios.insert(0, f"renombrado de '{old_username}' a '{new_username}'")
+
+            conn.commit()
+
+        detalle = "Modificado por el administrador: " + ", ".join(cambios) + "."
+        registrar_evento(new_username, "admin_editar_usuario", detalle, origen="Panel-Admin")
+        self._send_json(200, {"ok": True, "mensaje": f"Usuario '{new_username}' actualizado correctamente."})
+
+    def _handle_admin_delete_user(self, data: dict) -> None:
+        try:
+            user_id = int(data.get("id", 0))
+        except (TypeError, ValueError):
+            self._send_json(400, {"ok": False, "error": "ID de usuario inválido."})
+            return
+
+        with DB_LOCK, db_connect() as conn:
+            row = conn.execute("SELECT username FROM usuarios WHERE id = ?", (user_id,)).fetchone()
+            if not row:
+                self._send_json(404, {"ok": False, "error": "El usuario no existe."})
+                return
+
+            username = row["username"]
+            conn.execute("UPDATE sesiones SET activa = 0 WHERE username = ?", (username,))
+            conn.execute("DELETE FROM usuarios WHERE id = ?", (user_id,))
+            conn.commit()
+            FAILED_LOGINS.pop(username, None)
+            LOCKED_UNTIL.pop(username, None)
+
+        registrar_evento(
+            username,
+            "admin_eliminar_usuario",
+            "Usuario eliminado y sesiones revocadas por el administrador.",
+            origen="Panel-Admin",
+        )
+        self._send_json(200, {"ok": True, "mensaje": f"Usuario '{username}' eliminado correctamente."})
+
+    def _handle_admin_force_logout(self, data: dict) -> None:
+        try:
+            user_id = int(data.get("id", 0))
+        except (TypeError, ValueError):
+            self._send_json(400, {"ok": False, "error": "ID de usuario inválido."})
+            return
+
+        with DB_LOCK, db_connect() as conn:
+            row = conn.execute("SELECT username FROM usuarios WHERE id = ?", (user_id,)).fetchone()
+            if not row:
+                self._send_json(404, {"ok": False, "error": "El usuario no existe."})
+                return
+
+            username = row["username"]
+            cur = conn.execute("UPDATE sesiones SET activa = 0 WHERE username = ? AND activa = 1", (username,))
+            cerradas = cur.rowcount
+            conn.commit()
+            estaba_bloqueado = LOCKED_UNTIL.pop(username, 0) > time.time()
+            FAILED_LOGINS.pop(username, None)
+
+        acciones = []
+        if cerradas > 0:
+            acciones.append(f"{cerradas} sesión(es) cerrada(s)")
+        if estaba_bloqueado:
+            acciones.append("bloqueo temporal levantado")
+        if not acciones:
+            acciones.append("sin sesiones ni bloqueos activos")
+
+        detalle = "Acción del administrador: " + ", ".join(acciones) + "."
+        registrar_evento(username, "admin_forzar_logout", detalle, origen="Panel-Admin")
+        self._send_json(200, {"ok": True, "mensaje": f"Listo sobre '{username}': " + ", ".join(acciones) + "."})
+
+    # ----------------- LÓGICA DEL PORTAL (ESP32) -----------------
     def _handle_register(self, data: dict) -> None:
         username = str(data.get("username", "")).strip()
         password = str(data.get("password", ""))
+        origen = limpiar_origen(data.get("origen"))
 
         if not validar_usuario(username):
             self._send_json(400, {"ok": False, "error": "Usuario inválido (3-24 caracteres: letras, números, . _ -)."})
@@ -593,15 +1026,15 @@ class PortalHandler(BaseHTTPRequestHandler):
             self._send_json(409, {"ok": False, "error": "Ese nombre de usuario ya existe."})
             return
 
-        registrar_evento(username, "registro", "Cuenta creada desde el portal ESP32.")
+        registrar_evento(username, "registro", "Cuenta creada desde el portal ESP32.", origen=origen)
         self._send_json(201, {"ok": True, "mensaje": f"Usuario '{username}' creado correctamente."})
 
     def _handle_login(self, data: dict) -> None:
         username = str(data.get("username", "")).strip()
         password = str(data.get("password", ""))
+        origen = limpiar_origen(data.get("origen"))
         ahora_ts = time.time()
 
-        # Verificar bloqueo por fuerza bruta
         lock_exp = LOCKED_UNTIL.get(username, 0)
         if lock_exp > ahora_ts:
             restante = int(lock_exp - ahora_ts)
@@ -622,14 +1055,23 @@ class PortalHandler(BaseHTTPRequestHandler):
             if len(intentos) >= MAX_FAILED_ATTEMPTS:
                 LOCKED_UNTIL[username] = ahora_ts + LOCKOUT_SECONDS
                 FAILED_LOGINS[username] = []
-                registrar_evento(username or "(vacío)", "bloqueo_fuerza_bruta", f"Bloqueado {LOCKOUT_SECONDS}s tras {MAX_FAILED_ATTEMPTS} fallos.")
+                registrar_evento(
+                    username or "(vacío)",
+                    "bloqueo_fuerza_bruta",
+                    f"Bloqueado {LOCKOUT_SECONDS}s tras {MAX_FAILED_ATTEMPTS} fallos.",
+                    origen=origen,
+                )
                 self._send_json(429, {"ok": False, "error": "Demasiados intentos fallidos. Bloqueado 2 minutos."})
             else:
-                registrar_evento(username or "(vacío)", "login_fallido", f"Credenciales incorrectas (intento {len(intentos)}/{MAX_FAILED_ATTEMPTS}).")
+                registrar_evento(
+                    username or "(vacío)",
+                    "login_fallido",
+                    f"Credenciales incorrectas (intento {len(intentos)}/{MAX_FAILED_ATTEMPTS}).",
+                    origen=origen,
+                )
                 self._send_json(401, {"ok": False, "error": "Usuario o contraseña incorrectos."})
             return
 
-        # Login válido
         FAILED_LOGINS.pop(username, None)
         LOCKED_UNTIL.pop(username, None)
         token = secrets.token_urlsafe(24)
@@ -641,13 +1083,14 @@ class PortalHandler(BaseHTTPRequestHandler):
             )
             conn.commit()
 
-        registrar_evento(username, "login_exitoso", "Sesión iniciada correctamente.")
+        registrar_evento(username, "login_exitoso", "Sesión iniciada correctamente.", origen=origen)
         self._send_json(200, {"ok": True, "username": username, "token": token, "mensaje": "Bienvenido."})
 
     def _handle_change_password(self, data: dict) -> None:
         token = str(data.get("token", "")).strip()
         current_pwd = str(data.get("current_password", ""))
         new_pwd = str(data.get("new_password", ""))
+        origen = limpiar_origen(data.get("origen"))
 
         username = self._validar_sesion_usuario(token)
         if not username:
@@ -673,11 +1116,12 @@ class PortalHandler(BaseHTTPRequestHandler):
             )
             conn.commit()
 
-        registrar_evento(username, "cambio_password", "El usuario actualizó su contraseña.")
+        registrar_evento(username, "cambio_password", "El usuario actualizó su contraseña.", origen=origen)
         self._send_json(200, {"ok": True, "mensaje": "Contraseña actualizada correctamente."})
 
     def _handle_logout(self, data: dict) -> None:
         token = str(data.get("token", "")).strip()
+        origen = limpiar_origen(data.get("origen"))
         username = self._validar_sesion_usuario(token)
         if not username:
             self._send_json(401, {"ok": False, "error": "Sesión no activa o ya cerrada."})
@@ -687,7 +1131,7 @@ class PortalHandler(BaseHTTPRequestHandler):
             conn.execute("UPDATE sesiones SET activa = 0 WHERE token = ?", (token,))
             conn.commit()
 
-        registrar_evento(username, "logout", "El usuario cerró sesión y se desconectó del servidor.")
+        registrar_evento(username, "logout", "El usuario cerró sesión y se desconectó del servidor.", origen=origen)
         self._send_json(200, {"ok": True, "mensaje": "Sesión cerrada correctamente."})
 
     def _handle_me(self, data: dict) -> None:
