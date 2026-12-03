@@ -34,20 +34,29 @@ PORTAL_API_KEY = os.environ.get("PORTAL_API_KEY", "ESP32-CLAVE-SECRETA-2026")
 ADMIN_USER = os.environ.get("ADMIN_USER", "admin")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "Admin2026!")
 
-# Parámetros de seguridad
+# Parámetros de seguridad y cerradura
 SESSION_TTL_SECONDS = 3600       # 1 hora de sesión para usuarios del portal
 ADMIN_TTL_SECONDS = 7200         # 2 horas de sesión para el administrador
 MAX_FAILED_ATTEMPTS = 5          # Intentos fallidos antes de bloqueo
 FAILED_WINDOW_SECONDS = 300      # Ventana de 5 minutos
 LOCKOUT_SECONDS = 120            # Bloqueo temporal de 2 minutos
+LOCK_PULSE_SECONDS = 4           # Duración de apertura temporal (3-4 segundos)
 
 DB_LOCK = threading.Lock()
 SSE_LOCK = threading.Lock()
+LOCK_CMD_LOCK = threading.Lock()
 SSE_SUBSCRIBERS = []
 
 ADMIN_SESSIONS = {}              # token -> timestamp de expiración
 FAILED_LOGINS = {}               # username -> [timestamps]
 LOCKED_UNTIL = {}                # username -> timestamp de fin de bloqueo
+
+# Cola de órdenes remotas del admin y último estado reportado por el ESP32
+COMANDOS_CERRADURA = []
+ESP32_INFO = {
+    "ultimo_contacto_ts": 0.0,
+    "estado_cerradura": "desconocido",
+}
 
 
 # ==========================================================
@@ -157,7 +166,6 @@ def registrar_evento(username: str, evento: str, detalle: str, origen: str = "ES
 def obtener_datos_admin(filtro_usuario: str = "", filtro_evento: str = "") -> dict:
     ahora_ts = time.time()
     with DB_LOCK, db_connect() as conn:
-        # Expirar sesiones viejas
         conn.execute("UPDATE sesiones SET activa = 0 WHERE activa = 1 AND expira_ts < ?", (ahora_ts,))
         conn.commit()
 
@@ -200,12 +208,23 @@ def obtener_datos_admin(filtro_usuario: str = "", filtro_evento: str = "") -> di
         for row in conn.execute("SELECT evento, COUNT(*) AS c FROM historial GROUP BY evento").fetchall():
             conteos[row["evento"]] = row["c"]
 
+    with LOCK_CMD_LOCK:
+        ultimo_ts = ESP32_INFO["ultimo_contacto_ts"]
+        hace_seg = int(ahora_ts - ultimo_ts) if ultimo_ts > 0 else -1
+        cerradura = {
+            "online": 0 <= hace_seg <= 15,
+            "hace_seg": hace_seg,
+            "estado": ESP32_INFO["estado_cerradura"],
+            "pendientes": len(COMANDOS_CERRADURA),
+        }
+
     return {
         "total_usuarios": len(usuarios),
         "sesiones_activas": sesiones_activas,
         "usuarios": usuarios,
         "conteos": conteos,
         "eventos": eventos,
+        "cerradura": cerradura,
     }
 
 
@@ -217,7 +236,7 @@ HTML_ADMIN_LOGIN = r"""<!DOCTYPE html>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Admin — Control de Sesiones</title>
+  <title>Admin — Control de Sesiones y Cerradura</title>
   <style>
     body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }
     .card { background: #1e293b; padding: 2rem; border-radius: 12px; width: 100%; max-width: 360px; box-shadow: 0 10px 25px rgba(0,0,0,.4); border: 1px solid #334155; }
@@ -232,7 +251,7 @@ HTML_ADMIN_LOGIN = r"""<!DOCTYPE html>
 <body>
   <div class="card">
     <h1>Panel Administrador</h1>
-    <p style="font-size:.85rem;color:#94a3b8;">Inicia sesión para gestionar usuarios y consultar el historial en la nube.</p>
+    <p style="font-size:.85rem;color:#94a3b8;">Inicia sesión para controlar la cerradura, gestionar usuarios y ver el historial.</p>
     <div class="err">{ERR_MSG}</div>
     <form method="POST" action="/admin/login">
       <label for="username">Usuario administrador</label>
@@ -251,7 +270,7 @@ HTML_ADMIN_DASHBOARD = r"""<!DOCTYPE html>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Panel Administrador — Control de Sesiones</title>
+  <title>Panel Administrador — Control de Sesiones y Cerradura</title>
   <style>
     * { box-sizing: border-box; }
     body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 1.5rem; }
@@ -264,6 +283,8 @@ HTML_ADMIN_DASHBOARD = r"""<!DOCTYPE html>
     .btn:disabled { opacity: .6; cursor: not-allowed; }
     .btn-primary { background: #0284c7; }
     .btn-primary:hover:not(:disabled) { background: #0369a1; }
+    .btn-success { background: #059669; }
+    .btn-success:hover:not(:disabled) { background: #047857; }
     .btn-warn { background: #b45309; }
     .btn-warn:hover:not(:disabled) { background: #92400e; }
     .btn-danger { background: #dc2626; }
@@ -271,11 +292,13 @@ HTML_ADMIN_DASHBOARD = r"""<!DOCTYPE html>
     .btn-ghost { background: #334155; color: #e2e8f0; }
     .btn-ghost:hover:not(:disabled) { background: #475569; }
     .btn-sm { padding: .32rem .6rem; font-size: .78rem; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 1rem; margin-bottom: 1.5rem; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 1rem; margin-bottom: 1.5rem; }
     .stat { background: #1e293b; padding: 1rem; border-radius: 10px; border: 1px solid #334155; }
     .stat small { color: #94a3b8; display: block; }
     .stat strong { font-size: 1.6rem; color: #f8fafc; }
     .panel { background: #1e293b; padding: 1.15rem; border-radius: 10px; border: 1px solid #334155; margin-bottom: 1.25rem; }
+    .lock-row { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem; }
+    .lock-meta { display: flex; gap: .6rem; flex-wrap: wrap; align-items: center; }
     .filters, .inline-form { display: flex; gap: .65rem; flex-wrap: wrap; align-items: center; margin-bottom: 1rem; }
     input, select { padding: .52rem .75rem; border-radius: 6px; border: 1px solid #334155; background: #0f172a; color: #fff; font-size: .9rem; }
     .table-wrap { overflow-x: auto; }
@@ -290,6 +313,9 @@ HTML_ADMIN_DASHBOARD = r"""<!DOCTYPE html>
     .ev-bloqueo_fuerza_bruta { background: #9a3412; color: #fed7aa; }
     .ev-cambio_password { background: #581c87; color: #e9d5ff; }
     .ev-logout { background: #334155; color: #cbd5e1; }
+    .ev-apertura_usuario { background: #065f46; color: #a7f3d0; border: 1px solid #10b981; }
+    .ev-apertura_admin { background: #0369a1; color: #bae6fd; border: 1px solid #38bdf8; }
+    .ev-cierre_admin { background: #3f3f46; color: #e4e4e7; border: 1px solid #71717a; }
     .ev-admin_crear_usuario { background: #0c4a6e; color: #7dd3fc; }
     .ev-admin_editar_usuario { background: #713f12; color: #fde68a; }
     .ev-admin_eliminar_usuario { background: #881337; color: #fecdd3; }
@@ -310,7 +336,7 @@ HTML_ADMIN_DASHBOARD = r"""<!DOCTYPE html>
   <div class="wrap">
     <header>
       <div>
-        <h1>Control de Sesiones — Panel de Administración</h1>
+        <h1>Control de Sesiones y Cerradura — Panel Admin</h1>
         <span class="badge-live" id="liveStatus">En vivo (SSE conectado)</span>
       </div>
       <form method="POST" action="/admin/logout">
@@ -320,10 +346,30 @@ HTML_ADMIN_DASHBOARD = r"""<!DOCTYPE html>
 
     <div class="grid">
       <div class="stat"><small>Usuarios registrados</small><strong id="stUsers">0</strong></div>
-      <div class="stat"><small>Sesiones activas ahora</small><strong id="stActive">0</strong></div>
+      <div class="stat"><small>Sesiones activas</small><strong id="stActive">0</strong></div>
+      <div class="stat"><small>Aperturas cerradura</small><strong id="stOpens">0</strong></div>
       <div class="stat"><small>Inicios exitosos</small><strong id="stLogins">0</strong></div>
       <div class="stat"><small>Cambios de contraseña</small><strong id="stPwd">0</strong></div>
       <div class="stat"><small>Fallos / Bloqueos</small><strong id="stFails">0</strong></div>
+    </div>
+
+    <!-- CONTROL REMOTO DE CERRADURA -->
+    <div class="panel">
+      <h2>Control Remoto de Cerradura (LED ESP32)</h2>
+      <div id="lockMsg" class="msg" role="alert"></div>
+      <div class="lock-row">
+        <div class="lock-meta">
+          <span class="tag ev-logout" id="espOnlineBadge">ESP32: sin conexión aún</span>
+          <span class="tag ev-logout" id="lockStateBadge">Cerradura: desconocido</span>
+          <span style="font-size:.82rem;color:#94a3b8;" id="lockPendingText"></span>
+        </div>
+        <div class="actions">
+          <button class="btn btn-success" id="btnLockPulse" type="button" onclick="controlCerradura('pulso')">Abrir cerradura (4 seg)</button>
+          <button class="btn btn-warn" id="btnLockOpen" type="button" onclick="controlCerradura('abrir')">Mantener abierta</button>
+          <button class="btn btn-danger" id="btnLockClose" type="button" onclick="controlCerradura('cerrar')">Cerrar ahora</button>
+        </div>
+      </div>
+      <p class="hint" style="margin:.75rem 0 0;">Las órdenes remotas se ejecutan en el ESP32 en menos de 4 segundos y quedan registradas en el historial.</p>
     </div>
 
     <div class="panel">
@@ -341,7 +387,7 @@ HTML_ADMIN_DASHBOARD = r"""<!DOCTYPE html>
         <input id="newPass" type="password" placeholder="Contraseña inicial (mín. 6)" required>
         <button class="btn btn-primary" id="btnCreateUser" type="submit">+ Crear usuario</button>
       </form>
-      <p class="hint">Los usuarios creados aquí podrán iniciar sesión directamente desde el portal del ESP32. Permitidos: letras, números, punto (.), guion (-) y guion bajo (_).</p>
+      <p class="hint">Los usuarios creados aquí podrán iniciar sesión directamente desde el portal del ESP32 y accionar su apertura personal.</p>
 
       <div class="filters">
         <input id="fUserTable" placeholder="Buscar usuario registrado...">
@@ -370,6 +416,9 @@ HTML_ADMIN_DASHBOARD = r"""<!DOCTYPE html>
         <input id="fUser" placeholder="Filtrar historial por usuario...">
         <select id="fEvent">
           <option value="">Todos los eventos</option>
+          <option value="apertura_usuario">Apertura de cerradura (Usuario)</option>
+          <option value="apertura_admin">Apertura de cerradura (Admin)</option>
+          <option value="cierre_admin">Cierre de cerradura (Admin)</option>
           <option value="registro">Registro (Portal)</option>
           <option value="login_exitoso">Inicio de sesión</option>
           <option value="cambio_password">Cambio de contraseña</option>
@@ -414,6 +463,9 @@ HTML_ADMIN_DASHBOARD = r"""<!DOCTYPE html>
 
   <script>
     const labels = {
+      apertura_usuario: "Apertura (Usuario)",
+      apertura_admin: "Apertura (Admin)",
+      cierre_admin: "Cierre (Admin)",
       registro: "Registro",
       login_exitoso: "Inicio de sesión",
       login_fallido: "Acceso fallido",
@@ -432,8 +484,8 @@ HTML_ADMIN_DASHBOARD = r"""<!DOCTYPE html>
       return String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
     }
 
-    function showAdminMsg(text, ok) {
-      const box = document.getElementById("adminMsg");
+    function showBoxMsg(boxId, text, ok) {
+      const box = document.getElementById(boxId);
       box.textContent = text;
       box.className = "msg " + (ok ? "ok" : "err");
     }
@@ -446,6 +498,34 @@ HTML_ADMIN_DASHBOARD = r"""<!DOCTYPE html>
       });
       if (res.status === 401) { window.location.reload(); return null; }
       return await res.json();
+    }
+
+    function renderCerradura(c) {
+      if (!c) return;
+      const onlineEl = document.getElementById("espOnlineBadge");
+      const stateEl = document.getElementById("lockStateBadge");
+      const pendEl = document.getElementById("lockPendingText");
+
+      if (c.online) {
+        onlineEl.textContent = `ESP32 en línea (hace ${c.hace_seg}s)`;
+        onlineEl.className = "tag ev-login_exitoso";
+      } else {
+        onlineEl.textContent = c.hace_seg >= 0 ? `ESP32 sin señal (hace ${c.hace_seg}s)` : "ESP32: sin conexión aún";
+        onlineEl.className = "tag ev-login_fallido";
+      }
+
+      if (c.estado === "abierta") {
+        stateEl.textContent = "Cerradura: ABIERTA (LED encendido)";
+        stateEl.className = "tag ev-apertura_usuario";
+      } else if (c.estado === "cerrada") {
+        stateEl.textContent = "Cerradura: CERRADA (LED apagado)";
+        stateEl.className = "tag ev-logout";
+      } else {
+        stateEl.textContent = "Cerradura: sin reporte";
+        stateEl.className = "tag ev-logout";
+      }
+
+      pendEl.textContent = c.pendientes > 0 ? `Órdenes pendientes de entrega: ${c.pendientes}` : "";
     }
 
     function renderUsuarios() {
@@ -498,9 +578,12 @@ HTML_ADMIN_DASHBOARD = r"""<!DOCTYPE html>
 
       document.getElementById("stUsers").textContent = d.total_usuarios;
       document.getElementById("stActive").textContent = d.sesiones_activas.length;
+      document.getElementById("stOpens").textContent = (d.conteos.apertura_usuario || 0) + (d.conteos.apertura_admin || 0);
       document.getElementById("stLogins").textContent = d.conteos.login_exitoso || 0;
       document.getElementById("stPwd").textContent = d.conteos.cambio_password || 0;
       document.getElementById("stFails").textContent = (d.conteos.login_fallido || 0) + (d.conteos.bloqueo_fuerza_bruta || 0);
+
+      renderCerradura(d.cerradura);
 
       const act = document.getElementById("activeList");
       act.innerHTML = d.sesiones_activas.length
@@ -523,6 +606,19 @@ HTML_ADMIN_DASHBOARD = r"""<!DOCTYPE html>
         : `<tr><td colspan="5" style="color:#94a3b8;">Sin registros todavía.</td></tr>`;
     }
 
+    async function controlCerradura(accion) {
+      const btns = ["btnLockPulse", "btnLockOpen", "btnLockClose"].map(id => document.getElementById(id));
+      btns.forEach(b => b.disabled = true);
+      try {
+        const data = await adminPost("/admin/api/cerradura", { accion });
+        if (!data) return;
+        showBoxMsg("lockMsg", data.mensaje || data.error || "Orden procesada.", Boolean(data.ok));
+        cargar();
+      } finally {
+        btns.forEach(b => b.disabled = false);
+      }
+    }
+
     async function crearUsuario(ev) {
       ev.preventDefault();
       const btn = document.getElementById("btnCreateUser");
@@ -532,7 +628,7 @@ HTML_ADMIN_DASHBOARD = r"""<!DOCTYPE html>
       try {
         const data = await adminPost("/admin/api/usuarios/crear", { username, password });
         if (!data) return;
-        showAdminMsg(data.mensaje || data.error || "Operación completada.", Boolean(data.ok));
+        showBoxMsg("adminMsg", data.mensaje || data.error || "Operación completada.", Boolean(data.ok));
         if (data.ok) {
           document.getElementById("createUserForm").reset();
           cargar();
@@ -565,7 +661,7 @@ HTML_ADMIN_DASHBOARD = r"""<!DOCTYPE html>
       try {
         const data = await adminPost("/admin/api/usuarios/editar", { id, username, new_password });
         if (!data) return;
-        showAdminMsg(data.mensaje || data.error || "Operación completada.", Boolean(data.ok));
+        showBoxMsg("adminMsg", data.mensaje || data.error || "Operación completada.", Boolean(data.ok));
         if (data.ok) {
           cerrarModal();
           cargar();
@@ -580,7 +676,7 @@ HTML_ADMIN_DASHBOARD = r"""<!DOCTYPE html>
       if (!u) return;
       const data = await adminPost("/admin/api/usuarios/desconectar", { id });
       if (!data) return;
-      showAdminMsg(data.mensaje || data.error || "Operación completada.", Boolean(data.ok));
+      showBoxMsg("adminMsg", data.mensaje || data.error || "Operación completada.", Boolean(data.ok));
       cargar();
     }
 
@@ -592,7 +688,7 @@ HTML_ADMIN_DASHBOARD = r"""<!DOCTYPE html>
       }
       const data = await adminPost("/admin/api/usuarios/eliminar", { id });
       if (!data) return;
-      showAdminMsg(data.mensaje || data.error || "Operación completada.", Boolean(data.ok));
+      showBoxMsg("adminMsg", data.mensaje || data.error || "Operación completada.", Boolean(data.ok));
       cargar();
     }
 
@@ -604,6 +700,7 @@ HTML_ADMIN_DASHBOARD = r"""<!DOCTYPE html>
     });
 
     cargar();
+    setInterval(cargar, 10000);
 
     const sse = new EventSource("/admin/stream");
     sse.onmessage = () => cargar();
@@ -624,6 +721,8 @@ HTML_ADMIN_DASHBOARD = r"""<!DOCTYPE html>
 # ==========================================================
 class PortalHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
+        if getattr(self, "path", "") == "/api/portal/poll-cerradura":
+            return
         print(f"[{ahora_local_str()}] {self.address_string()} - {format % args}", flush=True)
 
     def _send_json(self, status: int, data: dict) -> None:
@@ -797,6 +896,18 @@ class PortalHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
 
+        # --- Control de cerradura del Administrador ---
+        if path == "/admin/api/cerradura":
+            if not self._is_admin_logged():
+                self._send_json(401, {"ok": False, "error": "Sesión de administrador requerida."})
+                return
+            data = self._read_json()
+            if data is None:
+                self._send_json(400, {"ok": False, "error": "JSON inválido."})
+                return
+            self._handle_admin_lock(data)
+            return
+
         # --- API de Gestión de Usuarios del Administrador ---
         if path.startswith("/admin/api/usuarios/"):
             if not self._is_admin_logged():
@@ -838,11 +949,108 @@ class PortalHandler(BaseHTTPRequestHandler):
                 self._handle_logout(data)
             elif path == "/api/portal/me":
                 self._handle_me(data)
+            elif path == "/api/portal/unlock":
+                self._handle_portal_unlock(data)
+            elif path == "/api/portal/poll-cerradura":
+                self._handle_poll_cerradura(data)
             else:
                 self._send_json(404, {"ok": False, "error": "Endpoint del portal no existe."})
             return
 
         self._send_json(404, {"ok": False, "error": "Ruta no encontrada."})
+
+    # ----------------- CONTROL DE CERRADURA (ADMIN Y ESP32) -----------------
+    def _handle_admin_lock(self, data: dict) -> None:
+        accion = str(data.get("accion", "")).strip().lower()
+        if accion not in ("pulso", "abrir", "cerrar"):
+            self._send_json(400, {"ok": False, "error": "Acción de cerradura no válida."})
+            return
+
+        cmd = {
+            "accion": accion,
+            "duracion": LOCK_PULSE_SECONDS,
+            "por": ADMIN_USER,
+        }
+        with LOCK_CMD_LOCK:
+            COMANDOS_CERRADURA.append(cmd)
+            if len(COMANDOS_CERRADURA) > 10:
+                COMANDOS_CERRADURA.pop(0)
+
+        if accion == "pulso":
+            registrar_evento(
+                ADMIN_USER,
+                "apertura_admin",
+                f"El administrador abrió la cerradura de forma remota ({LOCK_PULSE_SECONDS} s).",
+                origen="Panel-Admin",
+            )
+            msg = f"Orden enviada: el ESP32 abrirá la cerradura por {LOCK_PULSE_SECONDS} segundos."
+        elif accion == "abrir":
+            registrar_evento(
+                ADMIN_USER,
+                "apertura_admin",
+                "El administrador dejó la cerradura abierta manualmente.",
+                origen="Panel-Admin",
+            )
+            msg = "Orden enviada: la cerradura permanecerá abierta hasta que la cierres."
+        else:
+            registrar_evento(
+                ADMIN_USER,
+                "cierre_admin",
+                "El administrador cerró la cerradura manualmente.",
+                origen="Panel-Admin",
+            )
+            msg = "Orden enviada: el ESP32 cerrará la cerradura de inmediato."
+
+        self._send_json(200, {"ok": True, "mensaje": msg})
+
+    def _handle_portal_unlock(self, data: dict) -> None:
+        token = str(data.get("token", "")).strip()
+        origen = limpiar_origen(data.get("origen"))
+        username = self._validar_sesion_usuario(token)
+        if not username:
+            self._send_json(401, {"ok": False, "error": "Tu sesión expiró o fue cerrada. Inicia sesión de nuevo."})
+            return
+
+        registrar_evento(
+            username,
+            "apertura_usuario",
+            f"Apertura personal de cerradura ({LOCK_PULSE_SECONDS} s).",
+            origen=origen,
+        )
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "username": username,
+                "duracion": LOCK_PULSE_SECONDS,
+                "mensaje": f"Cerradura abierta para '{username}' por {LOCK_PULSE_SECONDS} segundos.",
+            },
+        )
+
+    def _handle_poll_cerradura(self, data: dict) -> None:
+        estado = str(data.get("estado_cerradura", "desconocido")).strip().lower()
+        if estado not in ("abierta", "cerrada"):
+            estado = "desconocido"
+
+        ahora_ts = time.time()
+        notificar = False
+        cmd = None
+
+        with LOCK_CMD_LOCK:
+            estaba_offline = (ahora_ts - ESP32_INFO["ultimo_contacto_ts"]) > 15
+            cambio_estado = ESP32_INFO["estado_cerradura"] != estado
+            ESP32_INFO["ultimo_contacto_ts"] = ahora_ts
+            ESP32_INFO["estado_cerradura"] = estado
+            if COMANDOS_CERRADURA:
+                cmd = COMANDOS_CERRADURA.pop(0)
+                notificar = True
+            if estaba_offline or cambio_estado:
+                notificar = True
+
+        if notificar:
+            notificar_sse()
+
+        self._send_json(200, {"ok": True, "comando": cmd})
 
     # ----------------- GESTIÓN DE USUARIOS (ADMIN) -----------------
     def _handle_admin_create_user(self, data: dict) -> None:
